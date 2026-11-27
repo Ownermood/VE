@@ -1,7 +1,14 @@
 __pycache__/
 *.py[cod]
 .env
+*.db
+*.db-wal
+*.db-shm
+bot_telethon_session*
+*.session*
 tmp/
 *.mp4
 *.ts
+*.jpg
+*.zip
 .DS_Store
