@@ -21,7 +21,12 @@ from core.origin_client import OriginClient
 from core.queue_manager import TaskQueueManager, cleanup_dir
 from db.database import DatabaseManager
 from utils.caption import format_video_caption
-from utils.thumbnail import download_valid_thumbnail
+from utils.thumbnail import (
+    clear_custom_thumbnail,
+    download_valid_thumbnail,
+    get_custom_thumbnail,
+    save_custom_thumbnail,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -317,7 +322,10 @@ async def _execute_single_download(
             raise last_err or RuntimeError("Download preparation failed.")
 
         mp4_path = media["mp4_path"]
-        thumb_path = media.get("thumb_path") if st["send_thumbnail"] else None
+        if st["send_thumbnail"]:
+            thumb_path = get_custom_thumbnail(user_id) or media.get("thumb_path")
+        else:
+            thumb_path = None
         size_bytes = os.path.getsize(mp4_path)
 
         if size_bytes > MAX_BOT_API_BYTES:
@@ -663,6 +671,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await q.message.reply_text(prompt_text)
         return
 
+    if data == "set_custom_thumb":
+        context.user_data["awaiting_custom_thumb"] = True
+        await q.message.reply_text("Apni custom thumbnail photo bhejo.")
+        return
+
+    if data == "clear_custom_thumb":
+        context.user_data.pop("awaiting_custom_thumb", None)
+        removed = clear_custom_thumbnail(user_id)
+        msg = "Custom thumbnail hata di gayi hai." if removed else "Koi custom thumbnail set nahi thi."
+        await q.message.reply_text(msg, reply_markup=_settings_keyboard(user_id))
+        return
+
     if data == "toggle_thumb":
         st = db.get_user_settings(user_id)
         db.update_user_settings(user_id, send_thumbnail=not st["send_thumbnail"])
@@ -754,6 +774,24 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("Use /batches, /sections, or /settings to navigate.")
 
 
+async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    if not user or not is_authorized_user(user.id):
+        return
+    if not context.user_data.get("awaiting_custom_thumb"):
+        return
+    photos = update.message.photo if update.message else None
+    if not photos:
+        return
+    context.user_data.pop("awaiting_custom_thumb", None)
+    with tempfile.TemporaryDirectory() as td:
+        raw_path = os.path.join(td, "upload.jpg")
+        tg_file = await photos[-1].get_file()
+        await tg_file.download_to_drive(custom_path=raw_path)
+        save_custom_thumbnail(user.id, raw_path)
+    await update.message.reply_text("Custom thumbnail set ho gayi hai!", reply_markup=_settings_keyboard(user.id))
+
+
 def build_application() -> Application:
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN is required in environment.")
@@ -765,6 +803,7 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("settings", cmd_settings))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     return app
 
