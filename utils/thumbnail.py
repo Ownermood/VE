@@ -1,36 +1,81 @@
 import os
+import shutil
 import urllib.request
 from typing import Optional
 
+CUSTOM_THUMB_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "tmp",
+    "custom_thumbs",
+)
+
+
+def is_valid_image(path: Optional[str]) -> bool:
+    if not path or not os.path.exists(path):
+        return False
+    if os.path.getsize(path) < 256:
+        return False
+    with open(path, "rb") as f:
+        header = f.read(16)
+    if header.startswith(b"\xff\xd8\xff"):
+        return True
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        return True
+    return False
+
 
 def download_valid_thumbnail(
-    thumb_url: Optional[str],
-    dest_path: str,
+    url: Optional[str],
+    out_path: str,
     opener: Optional[urllib.request.OpenerDirector] = None,
-    timeout: int = 20,
 ) -> Optional[str]:
-    if not thumb_url or not isinstance(thumb_url, str):
+    if not url or not isinstance(url, str):
         return None
-    url = thumb_url.strip()
-    if not (url.startswith("http://") or url.startswith("https://")):
+    clean_url = url.strip()
+    if not (clean_url.startswith("http://") or clean_url.startswith("https://")):
         return None
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    req = urllib.request.Request(
+        clean_url,
+        headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"},
+    )
     try:
-        req = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"},
-        )
-        client = opener or urllib.request.build_opener()
-        data = client.open(req, timeout=timeout).read()
-        if not data or len(data) < 512:
-            return None
-        is_jpeg = data[:3] == b"\xff\xd8\xff"
-        is_png = data[:8] == b"\x89PNG\r\n\x1a\n"
-        is_webp = data[:4] == b"RIFF" and data[8:12] == b"WEBP"
-        if not (is_jpeg or is_png or is_webp):
-            return None
-        os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
-        with open(dest_path, "wb") as f:
+        data = opener.open(req, timeout=20).read() if opener else urllib.request.urlopen(req, timeout=20).read()
+        with open(out_path, "wb") as f:
             f.write(data)
-        return dest_path
+        if is_valid_image(out_path):
+            return out_path
     except Exception:
-        return None
+        pass
+    if os.path.exists(out_path):
+        try:
+            os.remove(out_path)
+        except Exception:
+            pass
+    return None
+
+
+def custom_thumb_path(user_id: int) -> str:
+    os.makedirs(CUSTOM_THUMB_DIR, exist_ok=True)
+    return os.path.join(CUSTOM_THUMB_DIR, f"user_{user_id}.jpg")
+
+
+def get_custom_thumbnail(user_id: int) -> Optional[str]:
+    p = custom_thumb_path(user_id)
+    return p if is_valid_image(p) else None
+
+
+def save_custom_thumbnail(user_id: int, src_path: str) -> str:
+    dst = custom_thumb_path(user_id)
+    shutil.copyfile(src_path, dst)
+    return dst
+
+
+def clear_custom_thumbnail(user_id: int) -> bool:
+    p = custom_thumb_path(user_id)
+    if os.path.exists(p):
+        os.remove(p)
+        return True
+    return False
