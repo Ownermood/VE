@@ -6,6 +6,7 @@ import subprocess
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Optional
 from Crypto.Cipher import AES
 
@@ -458,13 +459,28 @@ class OriginClient:
         if not segs:
             return False
 
+        results: dict[int, bytes] = {}
+        done_count = 0
+        total_segs = len(segs)
+
+        def _dl_one(item: tuple[int, tuple[str, Optional[bytes], Optional[bytes]]]) -> tuple[int, bytes]:
+            i, (seg_name, k, iv) = item
+            raw = self.fetch_bytes(urllib.parse.urljoin(m3u8_url, seg_name), retries=4, timeout=35)
+            clean = self._unpad_pkcs7(AES.new(k, AES.MODE_CBC, iv).decrypt(raw)) if (k and iv) else raw
+            return i, clean
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(_dl_one, pair) for pair in enumerate(segs)]
+            for fut in as_completed(futs):
+                i, clean_bytes = fut.result()
+                results[i] = clean_bytes
+                done_count += 1
+                if progress_cb and (done_count % 100 == 0 or done_count == total_segs):
+                    progress_cb(f"{label}: {done_count}/{total_segs}")
+
         with open(out_ts, "wb") as out:
-            for idx, (seg_name, k, iv) in enumerate(segs):
-                raw = self.fetch_bytes(urllib.parse.urljoin(m3u8_url, seg_name), retries=5, timeout=45)
-                clean = self._unpad_pkcs7(AES.new(k, AES.MODE_CBC, iv).decrypt(raw)) if (k and iv) else raw
-                out.write(clean)
-                if progress_cb and ((idx + 1) % 75 == 0 or (idx + 1) == len(segs)):
-                    progress_cb(f"{label}: {idx + 1}/{len(segs)}")
+            for i in range(total_segs):
+                out.write(results[i])
         return True
 
     def prepare_lecture_media(
