@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.env
+tmp/
+*.mp4
+*.ts
+.DS_Store
