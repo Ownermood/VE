@@ -212,7 +212,7 @@ async def _perform_login(user_id: int, email: str, password: str, status_msg: An
         context.user_data.pop("pending_email", None)
         context.user_data["batches"] = batches
         await status_msg.delete()
-        await _show_batches(user_id, status_msg.chat if hasattr(status_msg, "chat") else status_msg, context, force_refresh=False)
+        await _show_batches(user_id, status_msg, context, force_refresh=False)
     except Exception as exc:
         context.user_data.pop("login_step", None)
         context.user_data.pop("pending_email", None)
