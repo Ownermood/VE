@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import tempfile
 from typing import Any, Optional
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -15,11 +16,12 @@ from telegram.ext import (
     filters,
 )
 
-from config import ALLOWED_QUALITIES, BOT_TOKEN, DEFAULT_COURSE_ID, MAX_BOT_API_BYTES, WORK_ROOT
+from config import ALLOWED_QUALITIES, BOT_TOKEN, MAX_BOT_API_BYTES, WORK_ROOT
 from core.origin_client import OriginClient
 from core.queue_manager import TaskQueueManager, cleanup_dir
 from db.database import DatabaseManager
 from utils.caption import format_video_caption
+from utils.thumbnail import download_valid_thumbnail
 
 logging.basicConfig(
     level=logging.INFO,
@@ -50,17 +52,16 @@ async def get_client_for_user(user_id: int, force_refresh: bool = False) -> Opti
             OriginClient,
             rec["email"],
             rec["password"],
-            rec["active_course_id"] or DEFAULT_COURSE_ID,
+            rec["active_course_id"] or None,
         )
         runtime_clients[user_id] = client
         return client
 
 
-def _batches_keyboard(batches: list[dict[str, Any]], active_id: str) -> InlineKeyboardMarkup:
+def _batches_keyboard(batches: list[dict[str, Any]]) -> InlineKeyboardMarkup:
     rows = []
     for idx, b in enumerate(batches[:15]):
-        mark = " [Active]" if b["id"] == active_id else ""
-        label = f"{idx + 1}. {b['title'][:34]}{mark}"
+        label = f"{idx + 1}. {b['title'][:40]}"
         rows.append([InlineKeyboardButton(label, callback_data=f"batch:{idx}")])
     rows.append([InlineKeyboardButton("Refresh Batches", callback_data="refresh_batches")])
     rows.append([InlineKeyboardButton("Settings", callback_data="open_settings")])
@@ -73,7 +74,7 @@ def _sections_keyboard(sec_names: list[str], sec_map: dict[str, list[dict[str, A
         count = len(sec_map[name])
         rows.append([InlineKeyboardButton(f"{name[:28]} ({count} Lectures)", callback_data=f"sec:{idx}")])
     rows.append([
-        InlineKeyboardButton("Batches", callback_data="open_batches"),
+        InlineKeyboardButton("Change Batch", callback_data="open_batches"),
         InlineKeyboardButton("Settings", callback_data="open_settings"),
     ])
     return InlineKeyboardMarkup(rows)
@@ -134,46 +135,49 @@ def _quality_keyboard(current_q: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(buttons)
 
 
-async def _perform_login(user_id: int, email: str, password: str, course_id: str, status_msg: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
-    try:
-        client = await asyncio.to_thread(OriginClient, email, password, course_id)
-        async with client_lock:
-            runtime_clients[user_id] = client
-        db.save_session(user_id, email, password, client.course_id)
-        db.clear_cache_prefix(f"{user_id}:")
-        context.user_data.pop("login_step", None)
-        context.user_data.pop("pending_email", None)
-        await status_msg.edit_text(
-            "Authentication successful.\n"
-            "Use /batches to view available batches or /sections to browse lectures."
-        )
-    except Exception as exc:
-        context.user_data.pop("login_step", None)
-        context.user_data.pop("pending_email", None)
-        logger.warning("Login failed for user %s: %s", user_id, exc)
-        await status_msg.edit_text(f"Authentication failed: {exc}")
-
-
 async def _show_batches(user_id: int, target_msg: Any, context: ContextTypes.DEFAULT_TYPE, force_refresh: bool = False) -> None:
     try:
         client = await get_client_for_user(user_id, force_refresh=force_refresh)
         if not client:
-            await target_msg.reply_text("Please log in first using /login email password [course_id].")
+            await target_msg.reply_text("Please log in first using /login email password.")
             return
 
-        cache_key = f"{user_id}:batches:{client.course_id}"
+        cache_key = f"{user_id}:batches"
         batches = None if force_refresh else db.get_cached(cache_key)
         if not batches:
-            batches = await asyncio.to_thread(client.list_batches)
+            batches = await asyncio.to_thread(client.discover_batches)
             db.set_cached(cache_key, batches, ttl_seconds=600)
 
         context.user_data["batches"] = batches
-        active_id = client.course_id
-        active_batch = next((b for b in batches if b["id"] == active_id), batches[0] if batches else {"title": "Batch", "thumbnail": ""})
-        db.set_active_course(user_id, active_id, active_batch.get("title", ""))
+        if not batches:
+            await target_msg.reply_text("No batches were found for this account.")
+            return
 
-        text = f"Batch Dashboard\n\nActive Batch: {active_batch.get('title', 'Batch')}\nSelect a batch below:"
-        kb = _batches_keyboard(batches, active_id)
+        if not client.course_id:
+            client.course_id = batches[0]["id"]
+            db.set_active_course(user_id, batches[0]["id"], batches[0].get("title", ""))
+
+        lines = ["Available Batches\n"]
+        for idx, b in enumerate(batches[:15], start=1):
+            lines.append(f"{idx}. {b['title']}")
+        lines.append("\nSelect a batch below:")
+        text = "\n".join(lines)
+        kb = _batches_keyboard(batches)
+
+        st = db.get_user_settings(user_id)
+        first_thumb_url = next((b.get("thumbnail") for b in batches if b.get("thumbnail")), "")
+        if st["send_thumbnail"] and first_thumb_url and not hasattr(target_msg, "edit_text"):
+            with tempfile.TemporaryDirectory() as td:
+                tpath = os.path.join(td, "batch_thumb.jpg")
+                valid_t = await asyncio.to_thread(download_valid_thumbnail, first_thumb_url, tpath, client.opener)
+                if valid_t:
+                    try:
+                        with open(valid_t, "rb") as tf:
+                            await target_msg.reply_photo(photo=tf, caption=text, reply_markup=kb)
+                        return
+                    except Exception:
+                        pass
+
         if hasattr(target_msg, "edit_text"):
             try:
                 await target_msg.edit_text(text, reply_markup=kb)
@@ -186,12 +190,46 @@ async def _show_batches(user_id: int, target_msg: Any, context: ContextTypes.DEF
         await target_msg.reply_text(f"Unable to load batches right now: {exc}")
 
 
+async def _perform_login(user_id: int, email: str, password: str, status_msg: Any, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        client = await asyncio.to_thread(OriginClient, email, password, None)
+        batches = await asyncio.to_thread(client.discover_batches)
+        first_id = batches[0]["id"] if batches else ""
+        first_title = batches[0]["title"] if batches else ""
+        if first_id:
+            client.course_id = first_id
+        async with client_lock:
+            runtime_clients[user_id] = client
+        db.save_session(user_id, email, password, first_id, first_title)
+        db.clear_cache_prefix(f"{user_id}:")
+        db.set_cached(f"{user_id}:batches", batches, ttl_seconds=600)
+        context.user_data.pop("login_step", None)
+        context.user_data.pop("pending_email", None)
+        context.user_data["batches"] = batches
+        await status_msg.delete()
+        await _show_batches(user_id, status_msg.chat if hasattr(status_msg, "chat") else status_msg, context, force_refresh=False)
+    except Exception as exc:
+        context.user_data.pop("login_step", None)
+        context.user_data.pop("pending_email", None)
+        logger.warning("Login failed for user %s: %s", user_id, exc)
+        try:
+            await status_msg.edit_text(f"Authentication failed: {exc}")
+        except Exception:
+            pass
+
+
 async def _show_sections(user_id: int, target_msg: Any, context: ContextTypes.DEFAULT_TYPE, force_refresh: bool = False) -> None:
     try:
         client = await get_client_for_user(user_id)
         if not client:
-            await target_msg.reply_text("Please log in first using /login email password [course_id].")
+            await target_msg.reply_text("Please log in first using /login email password.")
             return
+
+        if not client.course_id:
+            batches = await asyncio.to_thread(client.discover_batches)
+            if batches:
+                client.course_id = batches[0]["id"]
+                db.set_active_course(user_id, batches[0]["id"], batches[0].get("title", ""))
 
         cache_key = f"{user_id}:catalog:{client.course_id}"
         catalog = None if force_refresh else db.get_cached(cache_key)
@@ -199,7 +237,7 @@ async def _show_sections(user_id: int, target_msg: Any, context: ContextTypes.DE
             catalog = await asyncio.to_thread(client.scan_catalog)
             db.set_cached(cache_key, catalog, ttl_seconds=900)
 
-        batch_name = catalog.get("batch_name") or "Batch"
+        batch_name = catalog.get("batch_name") or "Selected Batch"
         db.set_active_course(user_id, client.course_id, batch_name)
         sec_map: dict[str, list[dict[str, Any]]] = catalog.get("sections") or {}
         context.user_data["catalog"] = catalog
@@ -207,7 +245,7 @@ async def _show_sections(user_id: int, target_msg: Any, context: ContextTypes.DE
         context.user_data["selected"] = set()
 
         if not sec_map:
-            await target_msg.reply_text(f"{batch_name}\n\nNo sections found for this batch.")
+            await target_msg.reply_text(f"{batch_name}\n\nNo sections found in this batch.")
             return
 
         sec_names = list(sec_map.keys())
@@ -215,7 +253,7 @@ async def _show_sections(user_id: int, target_msg: Any, context: ContextTypes.DE
         text = (
             f"{batch_name}\n"
             f"Sections: {len(sec_names)} | Lectures: {total_lectures}\n\n"
-            "Choose a subject or section:"
+            "Select a subject or section:"
         )
         kb = _sections_keyboard(sec_names, sec_map)
         if hasattr(target_msg, "edit_text"):
@@ -369,15 +407,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("Login", callback_data="start_login")],
-        [InlineKeyboardButton("Batches", callback_data="open_batches"), InlineKeyboardButton("Sections", callback_data="back_sec")],
+        [InlineKeyboardButton("My Batches", callback_data="open_batches"), InlineKeyboardButton("Sections", callback_data="back_sec")],
         [InlineKeyboardButton("Settings", callback_data="open_settings")],
     ])
     await update.message.reply_text(
         "Batch Manager Ready\n\n"
-        "1. Log in with /login email password [course_id]\n"
-        "2. Open /batches to choose a batch\n"
-        "3. Open /sections to browse subjects, sections, and lectures\n"
-        "4. Configure preferences in /settings",
+        "1. Sign in with /login email password\n"
+        "2. Select your batch automatically from the list\n"
+        "3. Browse sections and lectures to download",
         reply_markup=kb,
     )
 
@@ -401,9 +438,8 @@ async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     email = parts[1].strip()
     password = parts[2]
-    course_id = parts[3].strip() if len(parts) > 3 else DEFAULT_COURSE_ID
-    status = await update.effective_chat.send_message("Validating session...")
-    await _perform_login(user.id, email, password, course_id, status, context)
+    status = await update.effective_chat.send_message("Signing in and loading your batches...")
+    await _perform_login(user.id, email, password, status, context)
 
 
 async def cmd_batches(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -511,11 +547,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             chosen = batches[b_idx]
             client = await get_client_for_user(user_id)
             if not client:
-                await q.message.reply_text("Please log in first using /login email password [course_id].")
+                await q.message.reply_text("Please log in first using /login email password.")
                 return
-            updated = await asyncio.to_thread(client.switch_course, chosen["id"])
+            await asyncio.to_thread(client.select_batch, chosen["id"], chosen.get("title", ""))
             async with client_lock:
-                runtime_clients[user_id] = updated
+                runtime_clients[user_id] = client
             db.set_active_course(user_id, chosen["id"], chosen.get("title", ""))
             await _show_sections(user_id, q.message, context, force_refresh=False)
         return
@@ -528,7 +564,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     sec_names = list(sec_map.keys())
     multi_mode = bool(context.user_data.get("multi_mode", False))
     selected_ids: set[str] = context.user_data.setdefault("selected", set())
-    batch_name = (context.user_data.get("catalog") or {}).get("batch_name") or "Batch"
+    batch_name = (context.user_data.get("catalog") or {}).get("batch_name") or "Selected Batch"
 
     if data.startswith("sec:"):
         s_idx = int(data.split(":", 1)[1])
@@ -679,8 +715,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.message.delete()
         except Exception:
             pass
-        status = await update.effective_chat.send_message("Validating session...")
-        await _perform_login(user_id, email, password, DEFAULT_COURSE_ID, status, context)
+        status = await update.effective_chat.send_message("Signing in and loading your batches...")
+        await _perform_login(user_id, email, password, status, context)
         return
 
     setting_field = context.user_data.get("setting_field")
@@ -703,8 +739,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if m:
         vid = m.group(1)
         sec_map: dict[str, list[dict[str, Any]]] = context.user_data.get("sections") or {}
-        batch_name = (context.user_data.get("catalog") or {}).get("batch_name") or "Batch"
-        matched_sec = "Batch"
+        batch_name = (context.user_data.get("catalog") or {}).get("batch_name") or "Selected Batch"
+        matched_sec = "Selected Batch"
         matched_lec = {"id": vid, "title": "Lecture", "topic": "Lecture"}
         for sname, items in sec_map.items():
             for it in items:

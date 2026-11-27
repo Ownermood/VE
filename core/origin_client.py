@@ -24,24 +24,27 @@ QUALITY_TO_PLAYLIST: dict[str, list[str]] = {
 
 
 class OriginClient:
-    """Authorized session client for batch discovery, section/lecture browsing, and media assembly."""
+    """Authorized session client for automatic batch discovery, section/lecture browsing, and media assembly."""
 
-    def __init__(self, email: str, password: str, course_id: str = DEFAULT_COURSE_ID):
+    def __init__(self, email: str, password: str, course_id: Optional[str] = None):
         self.email = email.strip()
         self.password = password
-        self.course_id = (course_id or DEFAULT_COURSE_ID).strip()
+        self.course_id = (course_id or "").strip()
         self.opener = self._authenticate()
-        self.apk_key = self._fetch_apk_key()
         self.auth_token = self._fetch_auth_token()
+        self._apk_key_cache: dict[str, bytes] = {}
+        if self.course_id:
+            self._apk_key_cache[self.course_id] = self._fetch_apk_key(self.course_id)
 
     def _authenticate(self) -> urllib.request.OpenerDirector:
         if not self.email or not self.password:
             raise ValueError("Email and password are required.")
         cj = http.cookiejar.CookieJar()
         op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        referer_id = self.course_id or DEFAULT_COURSE_ID
         op.addheaders = [
             ("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"),
-            ("Referer", f"{BASE}/s/courses/{self.course_id}/take"),
+            ("Referer", f"{BASE}/s/courses/{referer_id}/take"),
         ]
         op.open(f"{BASE}/t/public/login?v3&type=phoneOtp&url=", timeout=30).read()
         time.sleep(0.2)
@@ -82,12 +85,22 @@ class OriginClient:
         assert last_err is not None
         raise last_err
 
-    def _fetch_apk_key(self) -> bytes:
-        html_doc = self.fetch_bytes(f"{BASE}/s/courses/{self.course_id}/take", timeout=30).decode("utf-8", "ignore")
+    def _get_apk_key(self, target_course_id: str) -> bytes:
+        cid = (target_course_id or self.course_id).strip()
+        if not cid:
+            raise RuntimeError("No course selected.")
+        if cid in self._apk_key_cache:
+            return self._apk_key_cache[cid]
+        html_doc = self.fetch_bytes(f"{BASE}/s/courses/{cid}/take", timeout=30).decode("utf-8", "ignore")
         m = re.search(r'apkId\s*=\s*"([0-9a-fA-F]+)"', html_doc)
         if not m:
-            raise RuntimeError("Unable to verify course access or session key.")
-        return bytes.fromhex(m.group(1)[32:])
+            raise RuntimeError("Unable to verify course access.")
+        key = bytes.fromhex(m.group(1)[32:])
+        self._apk_key_cache[cid] = key
+        return key
+
+    def _fetch_apk_key(self, target_course_id: Optional[str] = None) -> bytes:
+        return self._get_apk_key(target_course_id or self.course_id)
 
     def _fetch_auth_token(self) -> str:
         try:
@@ -96,20 +109,57 @@ class OriginClient:
         except Exception:
             return ""
 
-    def switch_course(self, new_course_id: str) -> "OriginClient":
-        return OriginClient(self.email, self.password, new_course_id)
+    def select_batch(self, new_course_id: str, batch_title: str = "") -> "OriginClient":
+        cid = new_course_id.strip()
+        self.course_id = cid
+        self._get_apk_key(cid)
+        return self
 
-    def list_batches(self) -> list[dict[str, Any]]:
+    def switch_course(self, new_course_id: str) -> "OriginClient":
+        return self.select_batch(new_course_id)
+
+    def _extract_title_from_html(self, html_doc: str, fallback_id: str) -> str:
+        for pattern in (
+            r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<h1[^>]*>([^<]+)</h1>',
+            r'<title[^>]*>([^<]+)</title>',
+        ):
+            m = re.search(pattern, html_doc, re.IGNORECASE)
+            if m:
+                raw = re.sub(r"\s+", " ", m.group(1)).strip()
+                cleaned = re.sub(r"\s*[-|–]\s*Origin Coaching.*$", "", raw, flags=re.IGNORECASE).strip()
+                if cleaned and cleaned.lower() not in {"login", "course", "home", "dashboard"}:
+                    return cleaned
+        return "Enrolled Course"
+
+    def _extract_thumb_from_html(self, html_doc: str) -> str:
+        for pattern in (
+            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'(https?://[^"\'\s>]+\.(?:jpg|jpeg|png|webp))',
+        ):
+            m = re.search(pattern, html_doc, re.IGNORECASE)
+            if m:
+                url = m.group(1).strip()
+                if url.startswith("http://") or url.startswith("https://"):
+                    return url
+        return ""
+
+    def discover_batches(self) -> list[dict[str, Any]]:
         batches: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         headers = {"Authorization": self.auth_token} if self.auth_token else {}
 
-        endpoints = [
+        candidate_endpoints = [
             f"{BASE}/s/mycourses",
-            f"{BASE}/s/courses/{self.course_id}/take",
-            f"{BASE}/s/courses/{self.course_id}",
+            f"{BASE}/s/courses",
+            f"{BASE}/t/u/myprofile",
         ]
-        for ep in endpoints:
+        if self.course_id:
+            candidate_endpoints.append(f"{BASE}/s/courses/{self.course_id}/take")
+        elif DEFAULT_COURSE_ID:
+            candidate_endpoints.append(f"{BASE}/s/courses/{DEFAULT_COURSE_ID}/take")
+
+        for ep in candidate_endpoints:
             try:
                 raw = self.opener.open(urllib.request.Request(ep, headers=headers), timeout=15).read().decode("utf-8", "ignore")
                 try:
@@ -119,22 +169,39 @@ class OriginClient:
                     for cid in re.findall(r"/courses/([0-9a-fA-F]{24})", raw):
                         if cid not in seen_ids:
                             seen_ids.add(cid)
-                            batches.append({
-                                "id": cid,
-                                "title": f"Batch ({cid[-6:]})",
-                                "thumbnail": "",
-                            })
+                            batches.append({"id": cid, "title": "", "thumbnail": ""})
             except Exception:
                 continue
 
-        if self.course_id not in seen_ids:
-            seen_ids.add(self.course_id)
-            batches.insert(0, {
-                "id": self.course_id,
-                "title": f"Active Batch ({self.course_id[-6:]})",
-                "thumbnail": "",
-            })
-        return batches
+        enriched: list[dict[str, Any]] = []
+        for idx, b in enumerate(batches[:15], start=1):
+            cid = b["id"]
+            title = (b.get("title") or "").strip()
+            thumb = (b.get("thumbnail") or "").strip()
+            if not title or not thumb:
+                try:
+                    page = self.opener.open(
+                        urllib.request.Request(f"{BASE}/s/courses/{cid}/take", headers=headers),
+                        timeout=12,
+                    ).read().decode("utf-8", "ignore")
+                    if not title:
+                        title = self._extract_title_from_html(page, cid)
+                    if not thumb:
+                        thumb = self._extract_thumb_from_html(page)
+                except Exception:
+                    pass
+            if not title:
+                title = f"Course Batch {idx}"
+            enriched.append({"id": cid, "title": title, "thumbnail": thumb})
+
+        if enriched and not self.course_id:
+            self.course_id = enriched[0]["id"]
+            try:
+                self._get_apk_key(self.course_id)
+            except Exception:
+                pass
+
+        return enriched
 
     def _collect_batches_from_json(self, obj: Any, out: list[dict[str, Any]], seen: set[str]) -> None:
         if isinstance(obj, dict):
@@ -142,10 +209,13 @@ class OriginClient:
             title = obj.get("courseTitle") or obj.get("batchName") or obj.get("title") or obj.get("name")
             thumb = obj.get("thumbnail") or obj.get("image") or obj.get("coverImage") or obj.get("poster") or ""
             if isinstance(cid, str) and re.fullmatch(r"[0-9a-fA-F]{24}", cid.strip()) and isinstance(title, str) and title.strip():
-                if cid.strip() not in seen and any(k in obj for k in ("courseTitle", "batchName", "sections", "chapters", "subjects", "modules", "course")):
-                    seen.add(cid.strip())
+                clean_id = cid.strip()
+                if clean_id not in seen and any(
+                    k in obj for k in ("courseTitle", "batchName", "sections", "chapters", "subjects", "modules", "course")
+                ):
+                    seen.add(clean_id)
                     out.append({
-                        "id": cid.strip(),
+                        "id": clean_id,
                         "title": title.strip(),
                         "thumbnail": thumb.strip() if isinstance(thumb, str) else "",
                     })
@@ -218,6 +288,15 @@ class OriginClient:
                 self._walk_structure(item, cur_subject, cur_section, meta_map, batch_holder)
 
     def scan_catalog(self) -> dict[str, Any]:
+        if not self.course_id:
+            batches = self.discover_batches()
+            if batches:
+                self.course_id = batches[0]["id"]
+            elif DEFAULT_COURSE_ID:
+                self.course_id = DEFAULT_COURSE_ID
+            else:
+                raise RuntimeError("No course available for this account.")
+
         meta_map: dict[str, dict[str, str]] = {}
         candidate_ids: list[str] = []
         batch_holder: dict[str, str] = {"name": ""}
@@ -238,13 +317,11 @@ class OriginClient:
             try:
                 body = self.opener.open(urllib.request.Request(route, headers=headers), timeout=15).read().decode("utf-8", "ignore")
                 if not batch_holder.get("name"):
-                    tm = re.search(r"<title[^>]*>([^<]+)</title>", body, re.IGNORECASE)
-                    if tm:
-                        batch_holder["name"] = tm.group(1).strip()
+                    title_guess = self._extract_title_from_html(body, self.course_id)
+                    if title_guess != "Enrolled Course":
+                        batch_holder["name"] = title_guess
                 if not batch_thumb:
-                    im = re.search(r'(https?://[^"\'\s>]+\.(?:jpg|jpeg|png|webp))', body, re.IGNORECASE)
-                    if im:
-                        batch_thumb = im.group(1)
+                    batch_thumb = self._extract_thumb_from_html(body)
                 for hex_id in re.findall(r"\b([0-9a-fA-F]{24})\b", body):
                     if hex_id != self.course_id and hex_id not in candidate_ids:
                         candidate_ids.append(hex_id)
@@ -283,8 +360,7 @@ class OriginClient:
                     or hint.get("subject")
                 )
                 if not sec_name or not str(sec_name).strip():
-                    parts = [p for p in surl.split("/") if p and not p.startswith("http")]
-                    sec_name = f"Section {parts[-3]}" if len(parts) >= 3 else "General Lectures"
+                    sec_name = "General Lectures"
                 sec_name = str(sec_name).strip()
 
                 duration = str(data.get("duration") or data.get("durationFormatted") or hint.get("duration") or "").strip()
@@ -309,7 +385,7 @@ class OriginClient:
             except Exception:
                 continue
 
-        batch_title = batch_holder.get("name") or f"Batch ({self.course_id[-6:]})"
+        batch_title = batch_holder.get("name") or "Selected Batch"
         return {
             "course_id": self.course_id,
             "batch_name": batch_title,
@@ -343,7 +419,14 @@ class OriginClient:
                 continue
         return urllib.parse.urljoin(base_dir, "hls_1M_.m3u8"), DEFAULT_QUALITY
 
-    def _decrypt_m3u8(self, m3u8_url: str, out_ts: str, progress_cb: Optional[Callable[[str], None]] = None, label: str = "VIDEO") -> bool:
+    def _decrypt_m3u8(
+        self,
+        apk_key: bytes,
+        m3u8_url: str,
+        out_ts: str,
+        progress_cb: Optional[Callable[[str], None]] = None,
+        label: str = "VIDEO",
+    ) -> bool:
         try:
             txt = self.fetch_bytes(m3u8_url, retries=4, timeout=30).decode("utf-8", "ignore")
         except Exception:
@@ -351,7 +434,7 @@ class OriginClient:
 
         def derive_key(key_uri: str) -> bytes:
             f = self.fetch_bytes(urllib.parse.urljoin(m3u8_url, key_uri), retries=4, timeout=25)
-            s1 = AES.new(self.apk_key, AES.MODE_ECB).decrypt(f[0:16])
+            s1 = AES.new(apk_key, AES.MODE_ECB).decrypt(f[0:16])
             return AES.new(s1, AES.MODE_ECB).decrypt(f[32:48])
 
         cur_key: Optional[bytes] = None
@@ -392,8 +475,12 @@ class OriginClient:
         progress_cb: Optional[Callable[[str], None]] = None,
     ) -> dict[str, Any]:
         if not re.fullmatch(r"[0-9a-fA-F]{24}", vid):
-            raise ValueError("Invalid video reference.")
+            raise ValueError("Invalid lecture reference.")
 
+        if not self.course_id:
+            raise RuntimeError("Please select a batch first.")
+
+        apk_key = self._get_apk_key(self.course_id)
         os.makedirs(work_dir, exist_ok=True)
         if progress_cb:
             progress_cb("Loading lecture details...")
@@ -427,7 +514,7 @@ class OriginClient:
         v_mp4 = os.path.join(work_dir, f"{vid}_v.mp4")
         final_mp4 = os.path.join(work_dir, f"{vid}_final.mp4")
 
-        if not self._decrypt_m3u8(video_url, v_ts, progress_cb, "VIDEO"):
+        if not self._decrypt_m3u8(apk_key, video_url, v_ts, progress_cb, "VIDEO"):
             raise RuntimeError("Failed to prepare video stream.")
 
         subprocess.run(
@@ -437,7 +524,7 @@ class OriginClient:
             stderr=subprocess.DEVNULL,
         )
 
-        has_audio = self._decrypt_m3u8(urllib.parse.urljoin(base_dir, AUDIO_VARIANT), a_ts, progress_cb, "AUDIO")
+        has_audio = self._decrypt_m3u8(apk_key, urllib.parse.urljoin(base_dir, AUDIO_VARIANT), a_ts, progress_cb, "AUDIO")
         if progress_cb:
             progress_cb("Merging audio and video...")
 
